@@ -1,0 +1,6 @@
+build/
+runs/
+traces/
+__pycache__/
+*.pyc
+.DS_Store
