@@ -12,6 +12,9 @@
  * Every square submatrix of the Cauchy matrix C[r][c] = inv(x_r ^ y_c) with
  * x_r = 128 + (parity_seq & 127), y_c = (media_seq & 127) is guaranteed
  * nonsingular over GF(256), achieving optimal MDS erasure recovery.
+ *
+ * Decoder uses bit-exact incremental peeling + unit-propagation cascade +
+ * symbolic-first RREF + 4-bit split-table SIMD (NEON / AVX2 / SSSE3).
  */
 
 #include <stddef.h>
@@ -27,16 +30,19 @@ struct gf256_media_slot {
     uint32_t seq;
     uint16_t payload_len;
     uint8_t  present;
-    uint8_t  sym[GF256_SYM_BYTES]; /* [len_hi, len_lo, payload..., zero-pad] */
+    uint8_t  sym[GF256_SYM_BYTES] __attribute__((aligned(32))); /* [len_hi, len_lo, payload...] */
 };
 
 struct gf256_parity_slot {
     uint32_t parity_seq;
     uint32_t win_start; /* inclusive media seq */
     uint32_t win_end;   /* inclusive media seq */
+    uint64_t unk_lo;    /* unknown offsets 0..63  relative to win_start */
+    uint64_t unk_hi;    /* unknown offsets 64..127 relative to win_start */
     uint16_t max_sym_len;
+    uint8_t  unk_cnt;
     uint8_t  valid;
-    uint8_t  sym[GF256_SYM_BYTES];
+    uint8_t  sym[GF256_SYM_BYTES] __attribute__((aligned(32)));
 };
 
 struct gf256_encoder {
@@ -47,6 +53,8 @@ struct gf256_encoder {
 struct gf256_decoder {
     struct gf256_media_slot  ring[GF256_RING_SIZE];
     struct gf256_parity_slot parities[GF256_MAX_PARITY];
+    uint64_t active_mask[2]; /* bit i set iff parities[i].valid */
+    uint64_t unit_mask[2];   /* bit i set iff parities[i].valid && unk_cnt == 1 */
     uint32_t parity_write_idx;
 };
 
@@ -75,9 +83,9 @@ void gf256_dec_add_parity(struct gf256_decoder *dec,
                           const uint8_t *sym, uint16_t sym_len);
 
 /*
- * Attempt RREF Gaussian-elimination recovery over GF(256) for any missing media
- * packets in [active_start, active_end]. Newly recovered packets are inserted
- * directly into dec->ring[].
+ * Attempt exact MDS recovery over GF(256) for any missing media packets in
+ * [active_start, active_end]. Newly recovered packets are inserted directly
+ * into dec->ring[].
  * Returns number of newly recovered media packets (>= 0).
  */
 int gf256_dec_solve(struct gf256_decoder *dec,
