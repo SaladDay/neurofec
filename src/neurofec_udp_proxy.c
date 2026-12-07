@@ -40,6 +40,10 @@
 #include "neurofec_common.h"
 #include "neurofec_infer.h"
 
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* Wire Framing Constants (outer payload <= 1386 B -> 0 IPv4 fragmentation)  */
 /* ------------------------------------------------------------------------- */
@@ -134,23 +138,96 @@ static inline uint32_t get_be32(const uint8_t *p)
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define NF_LITTLE_ENDIAN 1
+#else
+#define NF_LITTLE_ENDIAN 0
+#endif
+
+#if defined(__ARM_FEATURE_CRC32) && NF_LITTLE_ENDIAN
+/* Hardware IEEE 802.3 CRC32 needs no lookup table. */
+#elif NF_LITTLE_ENDIAN
+static uint32_t g_crc_tbl[8][256];
+#else
 static uint32_t g_crc_tbl[256];
+#endif
 
 static void crc32_init(void)
 {
+#if defined(__ARM_FEATURE_CRC32) && NF_LITTLE_ENDIAN
+    /* Nothing to initialize for hardware CRC32. */
+#elif NF_LITTLE_ENDIAN
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int j = 0; j < 8; j++)
+            c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+        g_crc_tbl[0][i] = c;
+    }
+    for (int t = 1; t < 8; t++) {
+        for (uint32_t i = 0; i < 256; i++)
+            g_crc_tbl[t][i] = (g_crc_tbl[t - 1][i] >> 8) ^ g_crc_tbl[0][g_crc_tbl[t - 1][i] & 0xFFU];
+    }
+#else
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int j = 0; j < 8; j++)
             c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
         g_crc_tbl[i] = c;
     }
+#endif
 }
 
 static uint32_t crc32_calc(const uint8_t *data, size_t len)
 {
     uint32_t c = 0xFFFFFFFFU;
+#if defined(__ARM_FEATURE_CRC32) && NF_LITTLE_ENDIAN
+    while (len >= 8U) {
+        uint64_t v;
+        memcpy(&v, data, 8U);
+        c = __crc32d(c, v);
+        data += 8U;
+        len -= 8U;
+    }
+    if (len >= 4U) {
+        uint32_t v;
+        memcpy(&v, data, 4U);
+        c = __crc32w(c, v);
+        data += 4U;
+        len -= 4U;
+    }
+    if (len >= 2U) {
+        uint16_t v;
+        memcpy(&v, data, 2U);
+        c = __crc32h(c, v);
+        data += 2U;
+        len -= 2U;
+    }
+    if (len)
+        c = __crc32b(c, *data);
+#elif NF_LITTLE_ENDIAN
+    while (len >= 8U) {
+        uint32_t lo, hi;
+        memcpy(&lo, data, 4U);
+        memcpy(&hi, data + 4U, 4U);
+        lo ^= c;
+        c = g_crc_tbl[7][lo & 0xFFU] ^
+            g_crc_tbl[6][(lo >> 8) & 0xFFU] ^
+            g_crc_tbl[5][(lo >> 16) & 0xFFU] ^
+            g_crc_tbl[4][(lo >> 24) & 0xFFU] ^
+            g_crc_tbl[3][hi & 0xFFU] ^
+            g_crc_tbl[2][(hi >> 8) & 0xFFU] ^
+            g_crc_tbl[1][(hi >> 16) & 0xFFU] ^
+            g_crc_tbl[0][(hi >> 24) & 0xFFU];
+        data += 8U;
+        len -= 8U;
+    }
+    while (len--)
+        c = g_crc_tbl[0][(c ^ *data++) & 0xFFU] ^ (c >> 8);
+#else
     for (size_t i = 0; i < len; i++)
         c = g_crc_tbl[(c ^ data[i]) & 0xFFU] ^ (c >> 8);
+#endif
     return c ^ 0xFFFFFFFFU;
 }
 
